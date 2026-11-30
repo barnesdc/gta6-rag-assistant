@@ -38,7 +38,7 @@ flowchart LR
 | --- | --- | --- |
 | Fetch | Pull pages through the MediaWiki `action=parse` API; strip infoboxes, navboxes, references | Clean text gives better embeddings; the API is more stable than scraping HTML |
 | Chunk | Split on headings, then ~1,200-char windows with 200 overlap; prefix each chunk with `Title > Section` | Chunks stay on one topic, and the prefix tells the embedding what the chunk is about |
-| Embed | Titan Text Embeddings V2, 1,024 dims, normalized | AWS-native and cheap; cosine similarity works because vectors are normalized |
+| Embed | Titan Text Embeddings V2 (or Nova Multimodal Embeddings), 1,024 dims | AWS-native and cheap; the model is chosen in config, with one index per model |
 | Store | Chroma persistent collection with metadata (source URL, section, fetch date, content hash) | Runs locally with zero ops; this is the only file to swap for OpenSearch or pgvector |
 | Retrieve | Top-k nearest chunks, dropping anything under a similarity floor | If nothing is relevant, the app says "I don't know" and makes **no** LLM call |
 | Generate | Claude Haiku 4.5 with a strict system prompt: answer only from context, cite `[n]`, treat context as data | Grounding plus citations reduce hallucination; the context rule defends against prompt injection hidden in wiki text |
@@ -48,9 +48,14 @@ changed, so the daily refresh after launch is cheap.
 
 ## Quick start
 
-Prerequisites: Python 3.11+, an AWS account with **Bedrock model access** granted for *Anthropic Claude Haiku 4.5*
-and *Amazon Titan Text Embeddings V2* (Bedrock console → Model access), and local AWS credentials
-(`aws configure` or `aws sso login`).
+Prerequisites: Python 3.11+, an AWS account with **Bedrock model access** for *Anthropic Claude Haiku 4.5*
+and an embedding model, and local AWS credentials (`aws configure` or `aws sso login`).
+
+Embedding model: the default is *Amazon Titan Text Embeddings V2*. If your account or region doesn't offer it,
+set `BEDROCK_EMBED_MODEL_ID=amazon.nova-2-multimodal-embeddings-v1:0` in `.env` to use *Amazon Nova Multimodal
+Embeddings* instead. Nova embeds documents and questions with different purposes (`GENERIC_INDEX` and
+`GENERIC_RETRIEVAL`), which suits retrieval. Each embedding model gets its own index, so switching only needs a
+re-`ingest`.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
@@ -73,7 +78,7 @@ docker compose run --rm api python -m app.cli ingest
 docker compose up
 ```
 
-**Minimum IAM permissions:** `bedrock:InvokeModel` on the Titan model and the Claude inference profile, and nothing else.
+**Minimum IAM permissions:** `bedrock:InvokeModel` on your embedding model and the Claude inference profile, and nothing else.
 
 **Cost:** a full ingest of the default ~20 pages is a few hundred Titan calls (fractions of a cent). Each question is
 one embedding call plus one Haiku call with roughly 2–3K input tokens.
@@ -99,7 +104,7 @@ embedding model, or sources, and record the numbers in a PR.
 ## Tests and CI
 
 ```bash
-pytest          # 20 offline tests; Bedrock is stubbed, so no AWS account is needed
+pytest          # 21 offline tests; Bedrock is stubbed, so no AWS account is needed
 ruff check .
 ```
 

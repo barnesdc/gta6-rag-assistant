@@ -24,8 +24,9 @@ class FakeEmbedder:
     def __init__(self):
         self.calls = 0
 
-    def embed(self, texts):
+    def embed(self, texts, purpose="index"):
         self.calls += len(texts)
+        self.last_purpose = purpose
         out = []
         for t in texts:
             v = [0.0] * DIM

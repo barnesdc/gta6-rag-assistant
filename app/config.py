@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     aws_region: str = "us-east-1"
     # Cross-region inference profile for Claude Haiku 4.5 (cheap + fast). Swap for Sonnet if you want.
     bedrock_llm_model_id: str = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+    # Titan Text Embeddings V2, or "amazon.nova-2-multimodal-embeddings-v1:0" for Nova embeddings
     bedrock_embed_model_id: str = "amazon.titan-embed-text-v2:0"
     embed_dimensions: int = 1024
     # Optional Bedrock Guardrail (create one in the console, paste its id/version here)

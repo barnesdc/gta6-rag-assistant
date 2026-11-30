@@ -1,4 +1,4 @@
-"""Thin wrappers around Amazon Bedrock: Titan embeddings and the Converse API for chat.
+"""Thin wrappers around Amazon Bedrock: text embeddings (Titan or Nova) and the Converse API for chat.
 
 Both classes take an optional boto3 client so tests can inject a fake one.
 """
@@ -21,7 +21,7 @@ _BOTO_CONFIG = Config(retries={"max_attempts": 6, "mode": "adaptive"}, read_time
 
 
 class Embedder(Protocol):
-    def embed(self, texts: list[str]) -> list[list[float]]: ...
+    def embed(self, texts: list[str], purpose: str = "index") -> list[list[float]]: ...
 
 
 class ChatModel(Protocol):
@@ -32,31 +32,62 @@ def runtime_client(settings: Settings):
     return boto3.client("bedrock-runtime", region_name=settings.aws_region, config=_BOTO_CONFIG)
 
 
-class TitanEmbedder:
-    """Amazon Titan Text Embeddings V2. One text per request (that's how the API works)."""
+class BedrockEmbedder:
+    """Bedrock text embeddings. Supports two model families, picked from the model id:
+
+    - amazon.titan-embed-text-v2:0            (Titan Text Embeddings V2, default)
+    - amazon.nova-2-multimodal-embeddings-v1:0 (Nova Multimodal Embeddings, newer)
+
+    `purpose` is "index" for documents and "query" for questions. Nova uses it to optimise
+    the vector for each side of retrieval; Titan ignores it.
+    """
 
     def __init__(self, settings: Settings, client=None):
         self.settings = settings
         self.client = client or runtime_client(settings)
+        self.model_id = settings.bedrock_embed_model_id
+        self.family = "nova" if "nova" in self.model_id else "titan"
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
-        vectors = []
-        for text in texts:
-            body = json.dumps(
+    def _body(self, text: str, purpose: str) -> str:
+        if self.family == "nova":
+            return json.dumps(
                 {
-                    "inputText": text[:8000],  # stay well under Titan's input limit
-                    "dimensions": self.settings.embed_dimensions,
-                    "normalize": True,
+                    "taskType": "SINGLE_EMBEDDING",
+                    "singleEmbeddingParams": {
+                        "embeddingPurpose": "GENERIC_RETRIEVAL" if purpose == "query" else "GENERIC_INDEX",
+                        "embeddingDimension": self.settings.embed_dimensions,  # 256, 384, 1024 or 3072
+                        "text": {"truncationMode": "END", "value": text},
+                    },
                 }
             )
+        return json.dumps(
+            {
+                "inputText": text[:8000],  # stay well under Titan's input limit
+                "dimensions": self.settings.embed_dimensions,  # 256, 512 or 1024
+                "normalize": True,
+            }
+        )
+
+    def _parse(self, payload: dict) -> list[float]:
+        if self.family == "nova":
+            return payload["embeddings"][0]["embedding"]
+        return payload["embedding"]
+
+    def embed(self, texts: list[str], purpose: str = "index") -> list[list[float]]:
+        vectors = []
+        for text in texts:  # both APIs take one text per synchronous request
             resp = self.client.invoke_model(
-                modelId=self.settings.bedrock_embed_model_id,
-                body=body,
+                modelId=self.model_id,
+                body=self._body(text, purpose),
                 contentType="application/json",
                 accept="application/json",
             )
-            vectors.append(json.loads(resp["body"].read())["embedding"])
+            vectors.append(self._parse(json.loads(resp["body"].read())))
         return vectors
+
+
+# Backwards-compatible name
+TitanEmbedder = BedrockEmbedder
 
 
 class BedrockChat:

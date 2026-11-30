@@ -18,12 +18,12 @@ from app.config import get_settings
 
 
 def _pipeline():
-    from app.bedrock import BedrockChat, TitanEmbedder
+    from app.bedrock import BedrockChat, BedrockEmbedder
     from app.rag import RagPipeline
     from app.store import VectorStore
 
     s = get_settings()
-    return RagPipeline(s, TitanEmbedder(s), BedrockChat(s), VectorStore(s))
+    return RagPipeline(s, BedrockEmbedder(s), BedrockChat(s), VectorStore(s))
 
 
 def cmd_fetch(args) -> int:

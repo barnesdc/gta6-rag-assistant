@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from app import __version__
-from app.bedrock import BedrockChat, TitanEmbedder
+from app.bedrock import BedrockChat, BedrockEmbedder
 from app.config import get_settings
 from app.rag import RagPipeline
 from app.store import VectorStore
@@ -31,7 +31,7 @@ STATIC = Path(__file__).parent / "static"
 @lru_cache
 def get_pipeline() -> RagPipeline:
     s = get_settings()
-    return RagPipeline(s, TitanEmbedder(s), BedrockChat(s), VectorStore(s))
+    return RagPipeline(s, BedrockEmbedder(s), BedrockChat(s), VectorStore(s))
 
 
 Pipeline = Annotated[RagPipeline, Depends(get_pipeline)]

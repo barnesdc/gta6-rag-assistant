@@ -1,0 +1,351 @@
+diff --git a/.env.example b/.env.example
+index f51e987..4f03364 100644
+--- a/.env.example
++++ b/.env.example
+@@ -4,6 +4,10 @@ AWS_REGION=us-east-1
+ AWS_PROFILE=default
+ 
+ BEDROCK_LLM_MODEL_ID=us.anthropic.claude-haiku-4-5-20251001-v1:0
++# Embeddings: Titan Text Embeddings V2 (default) or Nova Multimodal Embeddings.
++# If Titan isn't available in your account/region, switch to:
++#   BEDROCK_EMBED_MODEL_ID=amazon.nova-2-multimodal-embeddings-v1:0
++# Switching models builds a fresh index automatically; just re-run `ingest`.
+ BEDROCK_EMBED_MODEL_ID=amazon.titan-embed-text-v2:0
+ EMBED_DIMENSIONS=1024
+ 
+diff --git a/README.md b/README.md
+index b575a8c..1a77aca 100644
+--- a/README.md
++++ b/README.md
+@@ -38,7 +38,7 @@ flowchart LR
+ | --- | --- | --- |
+ | Fetch | Pull pages through the MediaWiki `action=parse` API; strip infoboxes, navboxes, references | Clean text gives better embeddings; the API is more stable than scraping HTML |
+ | Chunk | Split on headings, then ~1,200-char windows with 200 overlap; prefix each chunk with `Title > Section` | Chunks stay on one topic, and the prefix tells the embedding what the chunk is about |
+-| Embed | Titan Text Embeddings V2, 1,024 dims, normalized | AWS-native and cheap; cosine similarity works because vectors are normalized |
++| Embed | Titan Text Embeddings V2 (or Nova Multimodal Embeddings), 1,024 dims | AWS-native and cheap; the model is chosen in config, with one index per model |
+ | Store | Chroma persistent collection with metadata (source URL, section, fetch date, content hash) | Runs locally with zero ops; this is the only file to swap for OpenSearch or pgvector |
+ | Retrieve | Top-k nearest chunks, dropping anything under a similarity floor | If nothing is relevant, the app says "I don't know" and makes **no** LLM call |
+ | Generate | Claude Haiku 4.5 with a strict system prompt: answer only from context, cite `[n]`, treat context as data | Grounding plus citations reduce hallucination; the context rule defends against prompt injection hidden in wiki text |
+@@ -48,9 +48,14 @@ changed, so the daily refresh after launch is cheap.
+ 
+ ## Quick start
+ 
+-Prerequisites: Python 3.11+, an AWS account with **Bedrock model access** granted for *Anthropic Claude Haiku 4.5*
+-and *Amazon Titan Text Embeddings V2* (Bedrock console → Model access), and local AWS credentials
+-(`aws configure` or `aws sso login`).
++Prerequisites: Python 3.11+, an AWS account with **Bedrock model access** for *Anthropic Claude Haiku 4.5*
++and an embedding model, and local AWS credentials (`aws configure` or `aws sso login`).
++
++Embedding model: the default is *Amazon Titan Text Embeddings V2*. If your account or region doesn't offer it,
++set `BEDROCK_EMBED_MODEL_ID=amazon.nova-2-multimodal-embeddings-v1:0` in `.env` to use *Amazon Nova Multimodal
++Embeddings* instead. Nova embeds documents and questions with different purposes (`GENERIC_INDEX` and
++`GENERIC_RETRIEVAL`), which suits retrieval. Each embedding model gets its own index, so switching only needs a
++re-`ingest`.
+ 
+ ```bash
+ python -m venv .venv && source .venv/bin/activate
+@@ -73,7 +78,7 @@ docker compose run --rm api python -m app.cli ingest
+ docker compose up
+ ```
+ 
+-**Minimum IAM permissions:** `bedrock:InvokeModel` on the Titan model and the Claude inference profile, and nothing else.
++**Minimum IAM permissions:** `bedrock:InvokeModel` on your embedding model and the Claude inference profile, and nothing else.
+ 
+ **Cost:** a full ingest of the default ~20 pages is a few hundred Titan calls (fractions of a cent). Each question is
+ one embedding call plus one Haiku call with roughly 2–3K input tokens.
+@@ -99,7 +104,7 @@ embedding model, or sources, and record the numbers in a PR.
+ ## Tests and CI
+ 
+ ```bash
+-pytest          # 20 offline tests; Bedrock is stubbed, so no AWS account is needed
++pytest          # 21 offline tests; Bedrock is stubbed, so no AWS account is needed
+ ruff check .
+ ```
+ 
+diff --git a/app/bedrock.py b/app/bedrock.py
+index ac16a4c..ccaba05 100644
+--- a/app/bedrock.py
++++ b/app/bedrock.py
+@@ -1,4 +1,4 @@
+-"""Thin wrappers around Amazon Bedrock: Titan embeddings and the Converse API for chat.
++"""Thin wrappers around Amazon Bedrock: text embeddings (Titan or Nova) and the Converse API for chat.
+ 
+ Both classes take an optional boto3 client so tests can inject a fake one.
+ """
+@@ -21,7 +21,7 @@ _BOTO_CONFIG = Config(retries={"max_attempts": 6, "mode": "adaptive"}, read_time
+ 
+ 
+ class Embedder(Protocol):
+-    def embed(self, texts: list[str]) -> list[list[float]]: ...
++    def embed(self, texts: list[str], purpose: str = "index") -> list[list[float]]: ...
+ 
+ 
+ class ChatModel(Protocol):
+@@ -32,33 +32,64 @@ def runtime_client(settings: Settings):
+     return boto3.client("bedrock-runtime", region_name=settings.aws_region, config=_BOTO_CONFIG)
+ 
+ 
+-class TitanEmbedder:
+-    """Amazon Titan Text Embeddings V2. One text per request (that's how the API works)."""
++class BedrockEmbedder:
++    """Bedrock text embeddings. Supports two model families, picked from the model id:
++
++    - amazon.titan-embed-text-v2:0            (Titan Text Embeddings V2, default)
++    - amazon.nova-2-multimodal-embeddings-v1:0 (Nova Multimodal Embeddings, newer)
++
++    `purpose` is "index" for documents and "query" for questions. Nova uses it to optimise
++    the vector for each side of retrieval; Titan ignores it.
++    """
+ 
+     def __init__(self, settings: Settings, client=None):
+         self.settings = settings
+         self.client = client or runtime_client(settings)
++        self.model_id = settings.bedrock_embed_model_id
++        self.family = "nova" if "nova" in self.model_id else "titan"
+ 
+-    def embed(self, texts: list[str]) -> list[list[float]]:
+-        vectors = []
+-        for text in texts:
+-            body = json.dumps(
++    def _body(self, text: str, purpose: str) -> str:
++        if self.family == "nova":
++            return json.dumps(
+                 {
+-                    "inputText": text[:8000],  # stay well under Titan's input limit
+-                    "dimensions": self.settings.embed_dimensions,
+-                    "normalize": True,
++                    "taskType": "SINGLE_EMBEDDING",
++                    "singleEmbeddingParams": {
++                        "embeddingPurpose": "GENERIC_RETRIEVAL" if purpose == "query" else "GENERIC_INDEX",
++                        "embeddingDimension": self.settings.embed_dimensions,  # 256, 384, 1024 or 3072
++                        "text": {"truncationMode": "END", "value": text},
++                    },
+                 }
+             )
++        return json.dumps(
++            {
++                "inputText": text[:8000],  # stay well under Titan's input limit
++                "dimensions": self.settings.embed_dimensions,  # 256, 512 or 1024
++                "normalize": True,
++            }
++        )
++
++    def _parse(self, payload: dict) -> list[float]:
++        if self.family == "nova":
++            return payload["embeddings"][0]["embedding"]
++        return payload["embedding"]
++
++    def embed(self, texts: list[str], purpose: str = "index") -> list[list[float]]:
++        vectors = []
++        for text in texts:  # both APIs take one text per synchronous request
+             resp = self.client.invoke_model(
+-                modelId=self.settings.bedrock_embed_model_id,
+-                body=body,
++                modelId=self.model_id,
++                body=self._body(text, purpose),
+                 contentType="application/json",
+                 accept="application/json",
+             )
+-            vectors.append(json.loads(resp["body"].read())["embedding"])
++            vectors.append(self._parse(json.loads(resp["body"].read())))
+         return vectors
+ 
+ 
++# Backwards-compatible name
++TitanEmbedder = BedrockEmbedder
++
++
+ class BedrockChat:
+     """Claude (or any Bedrock chat model) through the model-agnostic Converse API."""
+ 
+diff --git a/app/cli.py b/app/cli.py
+index 444fea2..663b82a 100644
+--- a/app/cli.py
++++ b/app/cli.py
+@@ -18,12 +18,12 @@ from app.config import get_settings
+ 
+ 
+ def _pipeline():
+-    from app.bedrock import BedrockChat, TitanEmbedder
++    from app.bedrock import BedrockChat, BedrockEmbedder
+     from app.rag import RagPipeline
+     from app.store import VectorStore
+ 
+     s = get_settings()
+-    return RagPipeline(s, TitanEmbedder(s), BedrockChat(s), VectorStore(s))
++    return RagPipeline(s, BedrockEmbedder(s), BedrockChat(s), VectorStore(s))
+ 
+ 
+ def cmd_fetch(args) -> int:
+diff --git a/app/config.py b/app/config.py
+index bf35a25..4515500 100644
+--- a/app/config.py
++++ b/app/config.py
+@@ -13,6 +13,7 @@ class Settings(BaseSettings):
+     aws_region: str = "us-east-1"
+     # Cross-region inference profile for Claude Haiku 4.5 (cheap + fast). Swap for Sonnet if you want.
+     bedrock_llm_model_id: str = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
++    # Titan Text Embeddings V2, or "amazon.nova-2-multimodal-embeddings-v1:0" for Nova embeddings
+     bedrock_embed_model_id: str = "amazon.titan-embed-text-v2:0"
+     embed_dimensions: int = 1024
+     # Optional Bedrock Guardrail (create one in the console, paste its id/version here)
+diff --git a/app/main.py b/app/main.py
+index 83d6e00..1271506 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
+ from pydantic import BaseModel, Field
+ 
+ from app import __version__
+-from app.bedrock import BedrockChat, TitanEmbedder
++from app.bedrock import BedrockChat, BedrockEmbedder
+ from app.config import get_settings
+ from app.rag import RagPipeline
+ from app.store import VectorStore
+@@ -31,7 +31,7 @@ STATIC = Path(__file__).parent / "static"
+ @lru_cache
+ def get_pipeline() -> RagPipeline:
+     s = get_settings()
+-    return RagPipeline(s, TitanEmbedder(s), BedrockChat(s), VectorStore(s))
++    return RagPipeline(s, BedrockEmbedder(s), BedrockChat(s), VectorStore(s))
+ 
+ 
+ Pipeline = Annotated[RagPipeline, Depends(get_pipeline)]
+diff --git a/app/rag.py b/app/rag.py
+index 29da780..6a515bc 100644
+--- a/app/rag.py
++++ b/app/rag.py
+@@ -76,14 +76,14 @@ class RagPipeline:
+             chunks = chunk_document(doc, self.settings.chunk_size, self.settings.chunk_overlap)
+             for i in range(0, len(chunks), batch_size):
+                 batch = chunks[i : i + batch_size]
+-                self.store.add(batch, self.embedder.embed([c.text for c in batch]))
++                self.store.add(batch, self.embedder.embed([c.text for c in batch], purpose="index"))
+                 written += len(batch)
+             log.info("ingested %s (%d chunks)", doc.doc_id, len(chunks))
+         return IngestReport(added, updated, unchanged, written, round(time.perf_counter() - t0, 2))
+ 
+     # ---------- query ----------
+     def retrieve(self, question: str, k: int | None = None) -> list[Hit]:
+-        vector = self.embedder.embed([question])[0]
++        vector = self.embedder.embed([question], purpose="query")[0]
+         hits = self.store.search(vector, k or self.settings.top_k)
+         return [h for h in hits if h.score >= self.settings.min_score]
+ 
+diff --git a/app/store.py b/app/store.py
+index 9290fdb..0f01475 100644
+--- a/app/store.py
++++ b/app/store.py
+@@ -7,6 +7,7 @@ pgvector on Aurora, or Bedrock Knowledge Bases means replacing only this file.
+ 
+ from __future__ import annotations
+ 
++import re
+ from dataclasses import dataclass
+ 
+ import chromadb
+@@ -26,8 +27,17 @@ class Hit:
+ class VectorStore:
+     def __init__(self, settings: Settings, client: chromadb.ClientAPI | None = None):
+         self.client = client or chromadb.PersistentClient(path=str(settings.chroma_dir))
++        # One collection per embedding model: vectors from different models (or dimensions)
++        # can't be compared, so switching models gives you a fresh index instead of an error.
++        model_tag = re.sub(r"[^a-zA-Z0-9_-]", "-", settings.bedrock_embed_model_id)
++        name = f"{settings.collection_name}-{model_tag}-{settings.embed_dimensions}"[:63].strip("-_")
+         self.collection = self.client.get_or_create_collection(
+-            name=settings.collection_name, metadata={"hnsw:space": "cosine"}
++            name=name,
++            metadata={
++                "hnsw:space": "cosine",
++                "embed_model": settings.bedrock_embed_model_id,
++                "dimensions": settings.embed_dimensions,
++            },
+         )
+ 
+     def count(self) -> int:
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 21f3a69..ecf6cb9 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -24,8 +24,9 @@ class FakeEmbedder:
+     def __init__(self):
+         self.calls = 0
+ 
+-    def embed(self, texts):
++    def embed(self, texts, purpose="index"):
+         self.calls += len(texts)
++        self.last_purpose = purpose
+         out = []
+         for t in texts:
+             v = [0.0] * DIM
+diff --git a/tests/test_bedrock_and_fetch.py b/tests/test_bedrock_and_fetch.py
+index 4f75212..77dbf01 100644
+--- a/tests/test_bedrock_and_fetch.py
++++ b/tests/test_bedrock_and_fetch.py
+@@ -3,7 +3,7 @@
+ import io
+ import json
+ 
+-from app.bedrock import BedrockChat, TitanEmbedder
++from app.bedrock import BedrockChat, BedrockEmbedder
+ from app.config import Settings
+ from app.fetch import html_to_markdown, slugify
+ from eval.run_eval import first_supporting_rank
+@@ -12,11 +12,19 @@ from eval.run_eval import first_supporting_rank
+ class StubBedrock:
+     def __init__(self):
+         self.converse_kwargs = None
++        self.bodies = []
+ 
+     def invoke_model(self, modelId, body, **_):
+-        assert modelId == "amazon.titan-embed-text-v2:0"
+-        assert json.loads(body)["dimensions"] == 1024
+-        return {"body": io.BytesIO(json.dumps({"embedding": [0.1] * 1024}).encode())}
++        req = json.loads(body)
++        self.bodies.append(req)
++        if "nova" in modelId:
++            params = req["singleEmbeddingParams"]
++            payload = {
++                "embeddings": [{"embeddingType": "TEXT", "embedding": [0.2] * params["embeddingDimension"]}]
++            }
++        else:
++            payload = {"embedding": [0.1] * req["dimensions"]}
++        return {"body": io.BytesIO(json.dumps(payload).encode())}
+ 
+     def converse(self, **kwargs):
+         self.converse_kwargs = kwargs
+@@ -28,8 +36,21 @@ class StubBedrock:
+ 
+ 
+ def test_titan_embedder_shapes_request():
+-    vecs = TitanEmbedder(Settings(_env_file=None), client=StubBedrock()).embed(["a", "b"])
++    stub = StubBedrock()
++    vecs = BedrockEmbedder(Settings(_env_file=None), client=stub).embed(["a", "b"])
+     assert len(vecs) == 2 and len(vecs[0]) == 1024
++    assert stub.bodies[0] == {"inputText": "a", "dimensions": 1024, "normalize": True}
++
++
++def test_nova_embedder_uses_purpose_and_parses_response():
++    s = Settings(_env_file=None, bedrock_embed_model_id="amazon.nova-2-multimodal-embeddings-v1:0")
++    stub = StubBedrock()
++    emb = BedrockEmbedder(s, client=stub)
++    assert len(emb.embed(["doc text"], purpose="index")[0]) == 1024
++    emb.embed(["a question"], purpose="query")
++    purposes = [b["singleEmbeddingParams"]["embeddingPurpose"] for b in stub.bodies]
++    assert purposes == ["GENERIC_INDEX", "GENERIC_RETRIEVAL"]
++    assert stub.bodies[1]["singleEmbeddingParams"]["text"]["value"] == "a question"
+ 
+ 
+ def test_bedrock_chat_uses_converse_and_guardrail():
+diff --git a/tests/test_rag.py b/tests/test_rag.py
+index 0bf225c..3b57ce3 100644
+--- a/tests/test_rag.py
++++ b/tests/test_rag.py
+@@ -23,6 +23,7 @@ def test_ingest_is_incremental(pipeline):
+ def test_retrieve_finds_relevant_chunk(pipeline):
+     pipeline.ingest(DOCS)
+     hits = pipeline.retrieve("Which city is Vice City modeled after", k=3)
++    assert pipeline.embedder.last_purpose == "query"
+     assert hits, "expected at least one hit"
+     assert "Miami" in hits[0].text
+ 

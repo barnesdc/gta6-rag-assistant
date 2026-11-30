@@ -76,14 +76,14 @@ class RagPipeline:
             chunks = chunk_document(doc, self.settings.chunk_size, self.settings.chunk_overlap)
             for i in range(0, len(chunks), batch_size):
                 batch = chunks[i : i + batch_size]
-                self.store.add(batch, self.embedder.embed([c.text for c in batch]))
+                self.store.add(batch, self.embedder.embed([c.text for c in batch], purpose="index"))
                 written += len(batch)
             log.info("ingested %s (%d chunks)", doc.doc_id, len(chunks))
         return IngestReport(added, updated, unchanged, written, round(time.perf_counter() - t0, 2))
 
     # ---------- query ----------
     def retrieve(self, question: str, k: int | None = None) -> list[Hit]:
-        vector = self.embedder.embed([question])[0]
+        vector = self.embedder.embed([question], purpose="query")[0]
         hits = self.store.search(vector, k or self.settings.top_k)
         return [h for h in hits if h.score >= self.settings.min_score]
 

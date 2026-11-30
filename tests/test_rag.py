@@ -23,6 +23,7 @@ def test_ingest_is_incremental(pipeline):
 def test_retrieve_finds_relevant_chunk(pipeline):
     pipeline.ingest(DOCS)
     hits = pipeline.retrieve("Which city is Vice City modeled after", k=3)
+    assert pipeline.embedder.last_purpose == "query"
     assert hits, "expected at least one hit"
     assert "Miami" in hits[0].text
 

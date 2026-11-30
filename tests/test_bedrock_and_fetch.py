@@ -3,7 +3,7 @@
 import io
 import json
 
-from app.bedrock import BedrockChat, TitanEmbedder
+from app.bedrock import BedrockChat, BedrockEmbedder
 from app.config import Settings
 from app.fetch import html_to_markdown, slugify
 from eval.run_eval import first_supporting_rank
@@ -12,11 +12,19 @@ from eval.run_eval import first_supporting_rank
 class StubBedrock:
     def __init__(self):
         self.converse_kwargs = None
+        self.bodies = []
 
     def invoke_model(self, modelId, body, **_):
-        assert modelId == "amazon.titan-embed-text-v2:0"
-        assert json.loads(body)["dimensions"] == 1024
-        return {"body": io.BytesIO(json.dumps({"embedding": [0.1] * 1024}).encode())}
+        req = json.loads(body)
+        self.bodies.append(req)
+        if "nova" in modelId:
+            params = req["singleEmbeddingParams"]
+            payload = {
+                "embeddings": [{"embeddingType": "TEXT", "embedding": [0.2] * params["embeddingDimension"]}]
+            }
+        else:
+            payload = {"embedding": [0.1] * req["dimensions"]}
+        return {"body": io.BytesIO(json.dumps(payload).encode())}
 
     def converse(self, **kwargs):
         self.converse_kwargs = kwargs
@@ -28,8 +36,21 @@ class StubBedrock:
 
 
 def test_titan_embedder_shapes_request():
-    vecs = TitanEmbedder(Settings(_env_file=None), client=StubBedrock()).embed(["a", "b"])
+    stub = StubBedrock()
+    vecs = BedrockEmbedder(Settings(_env_file=None), client=stub).embed(["a", "b"])
     assert len(vecs) == 2 and len(vecs[0]) == 1024
+    assert stub.bodies[0] == {"inputText": "a", "dimensions": 1024, "normalize": True}
+
+
+def test_nova_embedder_uses_purpose_and_parses_response():
+    s = Settings(_env_file=None, bedrock_embed_model_id="amazon.nova-2-multimodal-embeddings-v1:0")
+    stub = StubBedrock()
+    emb = BedrockEmbedder(s, client=stub)
+    assert len(emb.embed(["doc text"], purpose="index")[0]) == 1024
+    emb.embed(["a question"], purpose="query")
+    purposes = [b["singleEmbeddingParams"]["embeddingPurpose"] for b in stub.bodies]
+    assert purposes == ["GENERIC_INDEX", "GENERIC_RETRIEVAL"]
+    assert stub.bodies[1]["singleEmbeddingParams"]["text"]["value"] == "a question"
 
 
 def test_bedrock_chat_uses_converse_and_guardrail():

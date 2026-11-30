@@ -7,6 +7,7 @@ pgvector on Aurora, or Bedrock Knowledge Bases means replacing only this file.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 import chromadb
@@ -26,8 +27,17 @@ class Hit:
 class VectorStore:
     def __init__(self, settings: Settings, client: chromadb.ClientAPI | None = None):
         self.client = client or chromadb.PersistentClient(path=str(settings.chroma_dir))
+        # One collection per embedding model: vectors from different models (or dimensions)
+        # can't be compared, so switching models gives you a fresh index instead of an error.
+        model_tag = re.sub(r"[^a-zA-Z0-9_-]", "-", settings.bedrock_embed_model_id)
+        name = f"{settings.collection_name}-{model_tag}-{settings.embed_dimensions}"[:63].strip("-_")
         self.collection = self.client.get_or_create_collection(
-            name=settings.collection_name, metadata={"hnsw:space": "cosine"}
+            name=name,
+            metadata={
+                "hnsw:space": "cosine",
+                "embed_model": settings.bedrock_embed_model_id,
+                "dimensions": settings.embed_dimensions,
+            },
         )
 
     def count(self) -> int:
