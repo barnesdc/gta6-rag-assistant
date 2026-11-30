@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets and local config
+.env
+.aws/
+
+# Scraped wiki pages and the vector index: regenerate with `fetch` + `ingest`.
+# (Keeps third-party content and large binaries out of the repo.)
+data/raw/*
+!data/raw/.gitkeep
+.chroma/

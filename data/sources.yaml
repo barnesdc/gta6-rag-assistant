@@ -1,0 +1,44 @@
+# Pages to pull into the index. Any MediaWiki site works: give its api.php URL and page titles.
+# Titles are case/space sensitive but redirects are followed. A bad title is skipped with a warning.
+#
+# GTA 6 launched Nov 19, 2026 and the wikis are changing daily. Re-run `fetch` + `ingest`
+# whenever you want: ingest only re-embeds pages whose text actually changed.
+#
+# Raw pages are NOT committed to git (see .gitignore). Respect each site's license and keep
+# the request delay so you don't hammer volunteer-run wikis.
+
+sites:
+  - name: GTA Wiki
+    prefix: gtawiki
+    # Independent GTA Wiki (left Fandom in March 2026). If this API path ever 404s,
+    # open https://gta.wiki/w/Special:Version and copy the "api.php" entry point.
+    api: https://gta.wiki/api.php
+    page_url: https://gta.wiki/w
+    license: "See the site footer (community wiki content, attribution required)"
+    pages:
+      - Grand Theft Auto VI
+      - Jason Duval
+      - Lucia Caminos
+      - Leonida
+      - Vice City (HD Universe)
+      - Brian Heder
+      - Cal Hampton
+      - Boobie Ike
+      - Dre'Quan Priest
+      - Raul Bautista
+      - Real Dimez
+      - Leonida Keys
+      - Port Gellhorn
+      - Ambrosia
+      - Mount Kalaga National Park
+      - Grassrivers
+
+  - name: Wikipedia
+    prefix: wikipedia
+    api: https://en.wikipedia.org/w/api.php
+    page_url: https://en.wikipedia.org/wiki
+    license: CC BY-SA 4.0
+    pages:
+      - Grand Theft Auto VI
+      - Grand Theft Auto
+      - Rockstar Games

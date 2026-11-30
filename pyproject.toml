@@ -1,0 +1,17 @@
+[project]
+name = "gta6-rag-assistant"
+version = "0.1.0"
+description = "Retrieval-augmented Q&A over Grand Theft Auto VI wiki pages, powered by AWS Bedrock."
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]

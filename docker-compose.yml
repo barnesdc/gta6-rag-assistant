@@ -1,0 +1,20 @@
+# Local run with your AWS credentials mounted read-only.
+#   docker compose run --rm api python -m app.cli fetch
+#   docker compose run --rm api python -m app.cli ingest
+#   docker compose up
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      AWS_PROFILE: ${AWS_PROFILE:-default}
+    volumes:
+      - ~/.aws:/home/appuser/.aws:ro
+      - ./data/raw:/app/data/raw
+      - chroma:/app/.chroma
+volumes:
+  chroma:
